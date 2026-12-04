@@ -45,10 +45,11 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
-      # No resource validation: find the archive, extract it safely and locate
-      # the project root (build.sh + TrollInstallerX.xcodeproj), whatever the
-      # archive's nesting happens to be.
-      - name: Extract source archive and enter project root
+      # No resource validation. The archive is extracted safely and merged into
+      # the checkout, so both layouts build: a self-contained archive (project
+      # files inside the zip) and a sources-only archive (build.sh /
+      # TrollInstallerX.xcodeproj already live in the repository).
+      - name: Extract source archive and locate project root
         shell: bash
         run: |
           set -euo pipefail
@@ -89,27 +90,62 @@ jobs:
                       if mode == stat.S_IFLNK:
                           raise SystemExit(f"Symbolic links are not allowed: {info.filename}")
 
-                  zf.extractall(destination)
+                  # Keep the repository's own workflow definitions intact.
+                  for info in infos:
+                      name = info.filename.replace("\\", "/")
+                      if name == ".github" or name.startswith(".github/"):
+                          continue
+                      zf.extract(info, destination)
           except zipfile.BadZipFile as exc:
               raise SystemExit(f"TrollInstallerX.zip is not a valid ZIP archive: {exc}")
           PY
 
-          # Enter the project root: the directory that holds build.sh and the
-          # Xcode project. Works with the project at the archive root or one
-          # level deeper.
-          PROJECT_ROOT="$(python3 - "$EXTRACT_DIR" <<'PY'
+          # Merge the archive into the checkout. A sources-only zip then sits
+          # next to the repository's build.sh / TrollInstallerX.xcodeproj.
+          cp -R "$EXTRACT_DIR"/. "$GITHUB_WORKSPACE"/
+
+          PROJECT_ROOT="$(python3 - "$GITHUB_WORKSPACE" <<'PY'
           import sys
           from pathlib import Path
 
           base = Path(sys.argv[1])
-          for candidate in [base, *sorted(base.glob("*")), *sorted(base.glob("*/*"))]:
-              if candidate.is_dir() and (candidate / "build.sh").is_file() and (candidate / "TrollInstallerX.xcodeproj").is_dir():
-                  print(candidate)
-                  break
-          else:
-              raise SystemExit("Could not locate the project root (needs build.sh and TrollInstallerX.xcodeproj)")
+          limit = 4
+          scanned = 0
+
+          def walk(directory, depth):
+              global scanned
+              if depth > limit or scanned > 5000:
+                  return
+              scanned += 1
+              yield directory
+              for child in sorted(directory.iterdir()):
+                  if child.is_dir() and not child.is_symlink():
+                      yield from walk(child, depth + 1)
+
+          matches = [d for d in walk(base, 0)
+                     if (d / "build.sh").is_file() and (d / "TrollInstallerX.xcodeproj").is_dir()]
+          if matches:
+              print(min(matches, key=lambda p: len(p.parts)), end="")
           PY
           )"
+
+          if [[ -z "$PROJECT_ROOT" ]]; then
+            echo "::error::Could not locate the project root (needs build.sh and TrollInstallerX.xcodeproj)."
+            python3 - "$GITHUB_WORKSPACE" <<'PY'
+          import sys
+          from pathlib import Path
+
+          base = Path(sys.argv[1])
+          projects = [str(p.parent) for p in base.glob("**/TrollInstallerX.xcodeproj")][:5]
+          scripts = [str(p) for p in base.glob("**/build.sh")][:5]
+          print(f"xcodeproj candidates: {projects or 'none'}")
+          print(f"build.sh candidates: {scripts or 'none'}")
+          top = sorted(p.name for p in base.iterdir())
+          print(f"archive/repo top level: {top}")
+          PY
+            exit 1
+          fi
+
           echo "Project root: $PROJECT_ROOT"
           echo "TIX_SOURCE_DIR=$PROJECT_ROOT" >> "$GITHUB_ENV"
 
@@ -146,7 +182,7 @@ jobs:
           if not ipa_path.is_file() or ipa_path.stat().st_size == 0:
               raise SystemExit("Build did not produce a non-empty TrollInstallerX.ipa")
 
-          with zipfile.ZipFile(ipa) as ipa:
+          with zipfile.ZipFile(ipa_path) as ipa:
               bad_member = ipa.testzip()
               if bad_member:
                   raise SystemExit(f"Corrupt IPA container entry: {bad_member}")
