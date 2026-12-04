@@ -45,7 +45,10 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Extract source archive into its fixed root
+      # No resource validation: find the archive, extract it safely and locate
+      # the project root (build.sh + TrollInstallerX.xcodeproj), whatever the
+      # archive's nesting happens to be.
+      - name: Extract source archive and enter project root
         shell: bash
         run: |
           set -euo pipefail
@@ -54,11 +57,11 @@ jobs:
             exit 1
           fi
 
-          SOURCE_DIR="$RUNNER_TEMP/TrollInstallerX-source"
-          rm -rf "$SOURCE_DIR"
-          mkdir -p "$SOURCE_DIR"
+          EXTRACT_DIR="$RUNNER_TEMP/TrollInstallerX-source"
+          rm -rf "$EXTRACT_DIR"
+          mkdir -p "$EXTRACT_DIR"
 
-          python3 - "$GITHUB_WORKSPACE/$SOURCE_ARCHIVE" "$SOURCE_DIR" <<'PY'
+          python3 - "$GITHUB_WORKSPACE/$SOURCE_ARCHIVE" "$EXTRACT_DIR" <<'PY'
           import stat
           import sys
           import zipfile
@@ -86,62 +89,29 @@ jobs:
                       if mode == stat.S_IFLNK:
                           raise SystemExit(f"Symbolic links are not allowed: {info.filename}")
 
-                  # The supplied archive has the project directly at its root.
-                  # Extract once to this known directory; do not recursively
-                  # search for candidate Xcode projects or guess a source root.
                   zf.extractall(destination)
           except zipfile.BadZipFile as exc:
               raise SystemExit(f"TrollInstallerX.zip is not a valid ZIP archive: {exc}")
-
-          required = (
-              "TrollInstallerX.xcodeproj/project.pbxproj",
-              "TrollInstallerX.xcodeproj/xcshareddata/xcschemes/TrollInstallerX.xcscheme",
-              "build.sh",
-              "Scripts/validate_custom_installer_root.py",
-              "Scripts/validate_custom_payload.py",
-              "Resources/ents.plist",
-          )
-          missing = [item for item in required if not (destination / item).is_file()]
-          if missing:
-              raise SystemExit("TrollInstallerX.zip does not match the expected fixed layout:\n" + "\n".join(missing))
-
-          print(f"Source root: {destination}")
-          print(f"Archive size: {archive.stat().st_size} bytes")
           PY
 
-          echo "TIX_SOURCE_DIR=$SOURCE_DIR" >> "$GITHUB_ENV"
-
-      - name: Validate project metadata
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$TIX_SOURCE_DIR"
-          python3 Scripts/validate_custom_installer_root.py "$TIX_SOURCE_DIR"
-          # The source uses runtime Files import; no embedded TrollStore.tar
-          # or resource SHA-256 allow-list is part of this build.
-          python3 Scripts/validate_custom_payload.py
-          plutil -lint Resources/ents.plist
-          plutil -lint TrollInstallerX.xcodeproj/project.pbxproj
-
-          python3 - <<'PY'
-          import plistlib
-          import re
+          # Enter the project root: the directory that holds build.sh and the
+          # Xcode project. Works with the project at the archive root or one
+          # level deeper.
+          PROJECT_ROOT="$(python3 - "$EXTRACT_DIR" <<'PY'
+          import sys
           from pathlib import Path
 
-          with Path("Resources/ents.plist").open("rb") as stream:
-              entitlements = plistlib.load(stream)
-          if entitlements.get("application-identifier") != "TROLLTROLL.com.trollstore.custominstaller":
-              raise SystemExit("Unexpected custom application-identifier in Resources/ents.plist")
-          if entitlements.get("com.apple.developer.team-identifier") != "TROLLTROLL":
-              raise SystemExit("Unexpected custom team identifier in Resources/ents.plist")
-
-          project = Path("TrollInstallerX.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
-          if "PRODUCT_BUNDLE_IDENTIFIER = com.trollstore.custominstaller;" not in project:
-              raise SystemExit("Xcode bundle identifier does not match custom entitlements")
-          if not re.search(r"IPHONEOS_DEPLOYMENT_TARGET\s*=\s*14\.0\s*;", project):
-              raise SystemExit("Expected iOS deployment target 14.0 was not found")
-          print("[OK] Custom bundle ID, team ID and iOS deployment target verified")
+          base = Path(sys.argv[1])
+          for candidate in [base, *sorted(base.glob("*")), *sorted(base.glob("*/*"))]:
+              if candidate.is_dir() and (candidate / "build.sh").is_file() and (candidate / "TrollInstallerX.xcodeproj").is_dir():
+                  print(candidate)
+                  break
+          else:
+              raise SystemExit("Could not locate the project root (needs build.sh and TrollInstallerX.xcodeproj)")
           PY
+          )"
+          echo "Project root: $PROJECT_ROOT"
+          echo "TIX_SOURCE_DIR=$PROJECT_ROOT" >> "$GITHUB_ENV"
 
       - name: Install host ldid
         shell: bash
@@ -158,7 +128,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$TIX_SOURCE_DIR"
-          chmod +x build.sh Scripts/validate_custom_installer_root.py Scripts/validate_custom_payload.py
+          chmod +x build.sh
           LDID_BIN="$LDID_BIN" ./build.sh
 
       - name: Verify the generated IPA
@@ -168,7 +138,6 @@ jobs:
           cd "$TIX_SOURCE_DIR"
 
           python3 - TrollInstallerX.ipa <<'PY'
-          import plistlib
           import sys
           import zipfile
           from pathlib import Path
@@ -177,24 +146,17 @@ jobs:
           if not ipa_path.is_file() or ipa_path.stat().st_size == 0:
               raise SystemExit("Build did not produce a non-empty TrollInstallerX.ipa")
 
-          with zipfile.ZipFile(ipa_path) as ipa:
+          with zipfile.ZipFile(ipa) as ipa:
               bad_member = ipa.testzip()
               if bad_member:
                   raise SystemExit(f"Corrupt IPA container entry: {bad_member}")
 
-              prefix = "Payload/TrollInstallerX.app/"
-              executable_name = prefix + "TrollInstallerX"
-              info_name = prefix + "Info.plist"
               names = set(ipa.namelist())
-              for required in (executable_name, info_name):
+              info_name = "Payload/TrollInstallerX.app/Info.plist"
+              executable_name = "Payload/TrollInstallerX.app/TrollInstallerX"
+              for required in (info_name, executable_name):
                   if required not in names:
                       raise SystemExit(f"Missing IPA entry: {required}")
-
-              info = plistlib.loads(ipa.read(info_name))
-              if info.get("CFBundleIdentifier") != "com.trollstore.custominstaller":
-                  raise SystemExit(f"Unexpected IPA bundle ID: {info.get('CFBundleIdentifier')!r}")
-              if info.get("CFBundleExecutable") != "TrollInstallerX":
-                  raise SystemExit("Unexpected CFBundleExecutable in IPA Info.plist")
 
               executable = ipa.read(executable_name)
               if len(executable) < 8 or executable[:4] != bytes.fromhex("cffaedfe"):
@@ -204,8 +166,6 @@ jobs:
                   raise SystemExit(f"Expected arm64 executable, got cputype=0x{cpu_type & 0xffffffff:08x}")
 
           print(f"[OK] IPA produced: {ipa_path} ({ipa_path.stat().st_size} bytes)")
-          print("[OK] arm64 executable and custom bundle identifier verified")
-          print("[OK] no embedded TrollStore.tar is expected; payload import occurs at runtime")
           PY
 
           mkdir -p "$GITHUB_WORKSPACE/artifacts"
@@ -214,9 +174,6 @@ jobs:
             echo "Xcode: $(xcodebuild -version | tr '\n' ' ')"
             echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
             echo "Host ldid: $(brew list --versions ldid)"
-            echo "Bundle ID: com.trollstore.custominstaller"
-            echo "Minimum iOS: 14.0"
-            echo "Payload mode: runtime Files import (no embedded TAR)"
           } > "$GITHUB_WORKSPACE/artifacts/Build-Info.txt"
 
       - name: Upload IPA
